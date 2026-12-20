@@ -25,7 +25,8 @@ def tekst(url):
     try:
         with urllib.request.urlopen(req, timeout=40) as r:
             return r.read().decode('utf-8', 'replace')
-    except Exception:
+    except Exception as e:
+        print('не открылось:', url, '-', repr(e)[:200])
         return None
 
 
@@ -44,14 +45,24 @@ def razobrat(t):
     if not m or m.group(2) not in MES_RU:
         return 'не нашёл заголовок «Обзор ставок … на <дата> года»'
     date = dt.date(int(m.group(3)), MES_RU.index(m.group(2)) + 1, int(m.group(1)))
-    # вторичка: «18,67% на вторичном» (с 16.09.2026) или «вторичный рынок — 18,68%» (2 и 9.09.2026)
-    h = re.search(r'(\d{1,2},\d{1,2})\s*% на вторичном', t) or re.search(r'вторичный рынок\s*—\s*(\d{1,2},\d{1,2})\s*%', t)
+    # вторичка: сначала блок «Средневзвешенные ставки: … вторичный рынок — 18,46%» (так с осени 2026),
+    # запасной — «18,67% на вторичном» (16.09.2026). 16.12.2026 запасной ловил ставку Сбербанка
+    # («18,4% на вторичном рынке») вместо средневзвешенной 18,46% — поэтому порядок именно такой.
+    h = re.search(r'вторичный рынок\s*—\s*(\d{1,2}(?:,\d{1,2})?)\s*%', t) or re.search(r'(\d{1,2},\d{1,2})\s*% на вторичном', t)
     if not h:
         return 'не нашёл средневзвешенную ставку по вторичке'
     r = {'high': num(h.group(1)), 'date': date.isoformat(), 'low': None, 'lowBank': None, 'spisok': []}
-    # «Минимальные ставки:» или «…минимальные ставки на покупку квартиры:», конец — «Максимальные ставки»
-    m = re.search(r'[Мм]инимальные ставки[^:.]{0,40}:', t)
-    j = t.find('Максимальные ставки', m.end()) if m else -1
+    # средневзвешенная по рефинансированию — для ипотечного монитора (квизы поле не читают)
+    rf = re.search(r'рефинансирование\s*—\s*(\d{1,2}(?:,\d{1,2})?)\s*%', t)
+    r['refi'] = num(rf.group(1)) if rf else None
+    # Заголовок списка: «Минимальные ставки:» (до осени 2026) или «Наиболее низкие ставки на покупку
+    # квартиры:» (так минимум с 09.12.2026). Конец — «Максимальные …» / «Наиболее высокие …».
+    # Из-за смены слов робот с осени считал, что списка нет («только картинка»), и держал 16,9%.
+    m = re.search(r'(?:[Мм]инимальные|[Нн]аиболее низкие) ставки[^:.]{0,40}:', t)
+    j = -1
+    if m:
+        k = re.search(r'Максимальные ставки|[Нн]аиболее высокие ставки', t[m.end():])
+        j = m.end() + k.start() if k else -1
     if not m or j < 0:
         return r   # списка в тексте нет (16.09.2026 он был только картинкой) — нижняя останется прежней
     spisok = re.findall(r'([^—%:]+?)\s+—\s+(\d{1,2}(?:,\d{1,2})?)\s*%', t[m.end():j])
@@ -101,6 +112,9 @@ def main():
             continue
         u = BASE % (d.day, MES[d.month - 1], d.year)
         h = tekst(u)
+        if h and 'Обзор ставок по ипотеке в банках на' not in h:
+            ttl = re.search(r'<title>([\s\S]{0,150}?)</title>', h)
+            print('открылось, но не обзор:', u, len(h), 'байт, title:', ttl.group(1).strip() if ttl else '—')
         if h and 'Обзор ставок по ипотеке в банках на' in h:
             url, r = u, razobrat(chistyy(h))
             break
@@ -129,6 +143,8 @@ def main():
         return trevoga(sreda, 'проверка правдоподобия не пройдена: ' + '; '.join(bad), nashel, url)
 
     novye = {'low': r['low'], 'high': r['high'], 'date': r['date'], 'src': 'ДОМ.РФ'}
+    if r.get('refi'):
+        novye['refi'] = r['refi']
     open('rates.json', 'w', encoding='utf-8').write(json.dumps(novye, ensure_ascii=False, separators=(',', ':')) + '\n')
     if note:
         novye['note'] = note   # квизы лишнее поле не читают; отчёт покажет его Елене
