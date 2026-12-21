@@ -52,9 +52,8 @@ def razobrat(t):
     if not h:
         return 'не нашёл средневзвешенную ставку по вторичке'
     r = {'high': num(h.group(1)), 'date': date.isoformat(), 'low': None, 'lowBank': None, 'spisok': []}
-    # средневзвешенная по рефинансированию — для ипотечного монитора (квизы поле не читают)
-    rf = re.search(r'рефинансирование\s*—\s*(\d{1,2}(?:,\d{1,2})?)\s*%', t)
-    r['refi'] = num(rf.group(1)) if rf else None
+    # рефинансирование — для ипотечного монитора (квизы эти поля не читают)
+    r.update(refi_razdel(t))
     # Заголовок списка: «Минимальные ставки:» (до осени 2026) или «Наиболее низкие ставки на покупку
     # квартиры:» (так минимум с 09.12.2026). Конец — «Максимальные …» / «Наиболее высокие …».
     # Из-за смены слов робот с осени считал, что списка нет («только картинка»), и держал 16,9%.
@@ -73,6 +72,42 @@ def razobrat(t):
     if not krup:
         return 'в минимальных ставках нет ни одного крупного банка: ' + '; '.join('%s — %s%%' % (b, fmt(v)) for b, v in r['spisok'])
     r['low'], r['lowBank'] = krup[0][1], krup[0][0]
+    return r
+
+
+N = r'(\d{1,2}(?:,\d{1,2})?)\s*%'
+
+
+def statya(t):
+    """Только текст самой статьи, без меню и соседних новостей (в них бывают чужие ставки)."""
+    i = t.find('Обзор ставок по ипотеке в банках на')
+    i = t.find('Обзор ставок по ипотеке в банках на', i + 10) if i >= 0 else -1
+    if i < 0:
+        return t
+    j = t.find('Читайте также', i)
+    return t[i:j if j > 0 else i + 12000]
+
+
+def refi_razdel(t):
+    """Средняя ставка рефинансирования, лучшее предложение и следующие три (без названий банков).
+    Формулировки ДОМ.РФ меняются каждую неделю, поэтому несколько вариантов. «Не изменилась» — refiSame."""
+    s = statya(t)
+    r = {'refi': None, 'refiMin': None, 'refiTop': [], 'refiSame': False}
+    for p in (r'Средневзвешенная ставка по рефинансированию[^%]{0,40}?' + N, r'рынке рефинансирования средневзвешенная ставка[^%]{0,20}?' + N,
+              r'по рефинансированию\s*—\s*' + N, r'рефинансирование\s*—\s*' + N):
+        m = re.search(p, s)
+        if m:
+            r['refi'] = num(m.group(1)); break
+    if r['refi'] is None and re.search(r'рефинансир[^.]{0,80}(не изменилась|прежнем уровне)|(не изменилась|прежнем уровне)[^.]{0,60}рефинансир', s):
+        r['refiSame'] = True
+    b = s.find('Какие ставки действуют по рефинансированию')
+    if b >= 0:
+        bl = s[b:b + 900]
+        m = re.search(r'Самое низкое[^%]{0,90}?' + N, bl)
+        if m:
+            r['refiMin'] = num(m.group(1))
+            rest = bl[m.end():m.end() + 260].split('В отдельных')[0].split('Банк Кубань')[0]
+            r['refiTop'] = [num(x) for x in re.findall(N, rest)][:3]
     return r
 
 
@@ -143,13 +178,26 @@ def main():
         return trevoga(sreda, 'проверка правдоподобия не пройдена: ' + '; '.join(bad), nashel, url)
 
     novye = {'low': r['low'], 'high': r['high'], 'date': r['date'], 'src': 'ДОМ.РФ'}
+    if r['refi'] is None and r['refiSame'] and tek.get('refi'):
+        r['refi'] = tek['refi']   # ДОМ.РФ: «ставка по рефинансированию не изменилась»
+    if r['refi'] and (not 5 < r['refi'] < 35 or (tek.get('refi') and abs(r['refi'] - tek['refi']) > MAX_SKACHOK)):
+        print('рефинансирование не прошло проверку, не пишу:', r['refi']); r['refi'] = None
     if r.get('refi'):
         novye['refi'] = r['refi']
+    if r['refiMin'] and 5 < r['refiMin'] <= (r['refi'] or 35):
+        novye['refiMin'] = r['refiMin']
+        novye['refiTop'] = [v for v in r['refiTop'] if r['refiMin'] <= v < 35]
+    # история средней ставки рефинансирования для графика монитора: последние 12 обзоров
+    hist = [h for h in tek.get('refiHist', []) if h[0] < r['date']]
+    if r.get('refi'):
+        hist.append([r['date'], r['refi']])
+    if hist:
+        novye['refiHist'] = hist[-12:]
     open('rates.json', 'w', encoding='utf-8').write(json.dumps(novye, ensure_ascii=False, separators=(',', ':')) + '\n')
     if note:
         novye['note'] = note   # квизы лишнее поле не читают; отчёт покажет его Елене
         open('rates.json', 'w', encoding='utf-8').write(json.dumps(novye, ensure_ascii=False, separators=(',', ':')) + '\n')
-    ist = dict(novye, lowBank=r['lowBank'], url=url, minimalnye=['%s — %s%%' % (b, fmt(v)) for b, v in r['spisok']])
+    ist = dict({k: v for k, v in novye.items() if k != 'refiHist'}, lowBank=r['lowBank'], url=url, minimalnye=['%s — %s%%' % (b, fmt(v)) for b, v in r['spisok']])
     open('istoriya/%s.json' % r['date'], 'w', encoding='utf-8').write(json.dumps(ist, ensure_ascii=False, indent=1) + '\n')
     print('ОБНОВЛЕНО:', nashel)
 
